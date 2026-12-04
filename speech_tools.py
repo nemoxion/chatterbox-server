@@ -109,18 +109,19 @@ def align_words(audio, sr, text, language, root):
                 tokens.append(vocab['|'])
             token_ranges.append((len(tokens), len(tokens) + len(ids)))
             tokens.extend(ids)
+        # The speech is fine without timings, so words that cannot be aligned are returned without them.
         if not tokens:
-            raise HTTPException(422, 'No alignable speech characters in input')
+            return records
         waveform = torchaudio.functional.resample(torch.from_numpy(np.asarray(audio).copy()), sr, 16000)
         inputs = processor(waveform.numpy(), sampling_rate=16000, return_tensors='pt')
         emissions = model(**inputs).logits.log_softmax(-1)
         try:
             aligned, scores = torchaudio.functional.forced_align(emissions, torch.tensor([tokens]), blank=blank)
-        except RuntimeError as exc:
-            raise HTTPException(422, 'Audio is too short or does not support alignment to the requested text') from exc
+        except RuntimeError:  # the audio is too short for the text
+            return records
         spans = torchaudio.functional.merge_tokens(aligned[0], scores[0].exp(), blank=blank)
         if len(spans) != len(tokens):
-            raise HTTPException(422, 'Alignment could not match all transcript tokens')
+            return records
         ratio = len(audio) / sr / emissions.shape[1]
         for record, (start, end) in zip(records, token_ranges):
             if end > start:
