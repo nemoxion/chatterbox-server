@@ -9,7 +9,7 @@ $repo = Split-Path -Parent $PSScriptRoot
 if (-not $Python) { $Python = Join-Path $repo '.venv\Scripts\python.exe' }
 if (-not (Test-Path -LiteralPath $Python)) { throw 'Pass -Python with the server environment executable, or run Setup.ps1 first.' }
 $Python = (Resolve-Path -LiteralPath $Python).Path
-& $Python -c "import chatterbox, gradio, torch; assert torch.cuda.is_available(), 'CUDA unavailable'"
+& $Python -c "import chatterbox, gradio, torch; assert torch.cuda.is_available() or torch.xpu.is_available(), 'No usable GPU'"
 if ($LASTEXITCODE -ne 0) { throw 'The Python environment cannot run the server.' }
 Push-Location $PSScriptRoot
 try {

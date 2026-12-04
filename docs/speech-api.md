@@ -8,14 +8,14 @@ The local server supports the request/response shape of OpenAI's speech API wher
 
 | Field | Behavior |
 | --- | --- |
-| `model` | `chatterbox-multilingual-v3`; omitted defaults to this model for existing clients |
+| `model` | `chatterbox-multilingual-v3` or `chatterbox-nano` (English only, faster); omitted uses the default model, or Multilingual V3 for other languages |
 | `input` | 1–4096 characters; legacy `text` alias remains accepted |
 | `voice` | `default`, a saved voice ID, or `{ "id": "saved-voice-id" }`; omitted/null uses default |
 | `response_format` | `mp3` (default), `wav`, `flac`, `opus` (Ogg), `aac` (ADTS), or `pcm` |
 | `speed` | 0.25–4, default 1; FFmpeg tempo adjustment preserves pitch |
 | `stream_format` | `audio` only; complete synthesis is buffered before returning bytes |
 | `language` | Local extension: model language code, default `en` |
-| `exaggeration`, `cfg_weight` | Existing Chatterbox controls |
+| `exaggeration`, `cfg_weight` | Existing Chatterbox controls; ignored by Nano |
 
 Raw PCM is mono 24 kHz signed 16-bit little-endian without headers. FFmpeg is required for MP3/Opus/AAC and speed changes. WAV and FLAC use libsndfile. Opus decodes at 48 kHz.
 

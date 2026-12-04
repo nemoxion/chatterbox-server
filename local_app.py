@@ -10,8 +10,10 @@ import base64
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
 import gradio as gr
+import librosa
 import numpy as np
 import soundfile as sf
 import torch
@@ -20,8 +22,10 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile, Request
 from fastapi.responses import Response, JSONResponse
 from fastapi.exceptions import RequestValidationError
 from pydantic import AliasChoices, BaseModel, Field, ConfigDict
+from accelerator import DEVICE, memory_status, optimize, prevent_throttling, release_memory
 from speech_tools import FORMATS, adjust_speed, encode_audio, decoded_audio, check_alignment, align_words
 from chatterbox.mtl_tts import ChatterboxMultilingualTTS, SUPPORTED_LANGUAGES
+from chatterbox.tts_turbo import ChatterboxTurboTTS
 from chatterbox.models.s3gen.s3gen import get_resampler
 from chatterbox.models.s3gen.utils import mel as mel_utils
 from s3tokenizer.utils import _mel_filters
@@ -30,31 +34,40 @@ ROOT = Path(__file__).resolve().parent
 DATA = ROOT / 'data'
 VOICES = DATA / 'voices'
 VOICES.mkdir(parents=True, exist_ok=True)
+MULTILINGUAL = 'chatterbox-multilingual-v3'
+NANO = 'chatterbox-nano'  # English only, much faster
+MODEL_IDS = [MULTILINGUAL, NANO]
 model = None
+model_id = None
 default_conds = None
 state = 'unloaded'
 lock = threading.Lock()
 voice_lock = threading.Lock()
 SETTINGS_FILE = DATA / 'settings.json'
 idle_timeout_seconds = 7200
+default_model = MULTILINGUAL
 if SETTINGS_FILE.exists():
-    idle_timeout_seconds = json.loads(SETTINGS_FILE.read_text(encoding='utf-8'))['idle_timeout_seconds']
+    saved_settings = json.loads(SETTINGS_FILE.read_text(encoding='utf-8'))
+    idle_timeout_seconds = saved_settings['idle_timeout_seconds']
+    default_model = saved_settings.get('default_model', MULTILINGUAL)
+    if default_model not in MODEL_IDS:
+        raise ValueError('Invalid default model in data/settings.json')
     if type(idle_timeout_seconds) is not int or not 0 <= idle_timeout_seconds <= 2592000:
         raise ValueError('Invalid idle timeout in data/settings.json')
 last_used = None
 
 def unload_locked():
-    global model, default_conds, state, last_used
+    global model, model_id, default_conds, state, last_used
     state = 'unloading'
     model = None
+    model_id = None
     default_conds = None
     get_resampler.cache_clear()
     mel_utils.mel_basis.clear()
     mel_utils.hann_window.clear()
     _mel_filters.cache_clear()
-    torch.backends.cuda.cufft_plan_cache.clear()
     gc.collect()
-    torch.cuda.empty_cache()
+    release_memory()
     last_used = None
     state = 'unloaded'
 
@@ -81,22 +94,30 @@ async def lifespan(app):
 
 def status():
     return {
-        'model': 'chatterbox-multilingual-v3', 'state': state,
-        'loaded': model is not None, 'device': 'cuda',
+        'model': model_id or default_model, 'state': state,
+        'default_model': default_model, 'available_models': MODEL_IDS,
+        'loaded': model is not None, 'device': DEVICE,
         'idle_timeout_seconds': idle_timeout_seconds,
         'idle_seconds': round(time.monotonic() - last_used, 1) if last_used is not None else None,
-        'gpu': torch.cuda.get_device_name(0),
-        'gpu_allocated_mb': round(torch.cuda.memory_allocated() / 1024**2, 1),
-        'gpu_reserved_mb': round(torch.cuda.memory_reserved() / 1024**2, 1),
+        **memory_status(),
     }
 
-def load_locked():
-    global model, default_conds, state, last_used
+def load_locked(requested=None):
+    global model, model_id, default_conds, state, last_used
+    requested = requested or default_model
+    if model is not None and model_id != requested:
+        unload_locked()
     if model is None:
+        if requested == NANO and not (DATA / 'models-nano' / 't3_nano_v1.safetensors').is_file():
+            raise HTTPException(503, 'Nano model missing. Run scripts/download_artifacts.py --group nano')
         state = 'loading'
         try:
-            model = ChatterboxMultilingualTTS.from_local(DATA / 'models', device='cuda', t3_model='v3')
-            default_conds = model.conds
+            if requested == NANO:
+                loaded = ChatterboxTurboTTS.from_local(DATA / 'models-nano', device=DEVICE, nano=True)
+            else:
+                loaded = ChatterboxMultilingualTTS.from_local(DATA / 'models', device=DEVICE, t3_model='v3')
+            optimize(loaded)
+            model, model_id, default_conds = loaded, requested, loaded.conds
         finally:
             state = 'loaded' if model is not None else 'unloaded'
     last_used = time.monotonic()
@@ -147,23 +168,39 @@ def save_voice(name, data):
         (VOICES / f'{voice_id}.json').write_text(json.dumps(metadata, ensure_ascii=False), encoding='utf-8')
     return metadata
 
-def synthesize(text, language='en', reference=None, voice=None, exaggeration=0.5, cfg_weight=0.5):
+def choose_model(requested, language):
+    """Without a requested model, use the default one if it speaks the language."""
+    if requested and requested not in MODEL_IDS:
+        raise HTTPException(404, f'Unknown model. Use {" or ".join(MODEL_IDS)}; OpenAI hosted models are not available here')
+    if requested == NANO and language != 'en':
+        raise HTTPException(422, f'{NANO} only supports English. Use {MULTILINGUAL}')
+    return requested or (default_model if language == 'en' else MULTILINGUAL)
+
+def synthesize(text, language='en', reference=None, voice=None, exaggeration=0.5, cfg_weight=0.5, requested_model=None):
     global last_used
     if not text.strip() or len(text) > 4096:
         raise HTTPException(422, 'Text must contain 1 to 4096 characters')
     if language not in SUPPORTED_LANGUAGES:
         raise HTTPException(422, 'Unsupported language')
+    chosen = choose_model(requested_model, language)
     with lock:
         if voice:
             voice_metadata(voice)
             reference = str(VOICES / f'{voice}.wav')
-        load_locked()
+        if chosen == NANO and reference and librosa.get_duration(path=reference) <= 5:
+            if requested_model:
+                raise HTTPException(422, f'{NANO} needs a voice sample longer than 5 seconds')
+            chosen = MULTILINGUAL
+        load_locked(chosen)
         # References must not leak into subsequent default-voice calls.
         model.conds = default_conds
         try:
             with torch.inference_mode():
-                wav = model.generate(text, language_id=language, audio_prompt_path=reference or None,
-                                     exaggeration=exaggeration, cfg_weight=cfg_weight)
+                if chosen == NANO:  # has no exaggeration or cfg_weight
+                    wav = model.generate(text, audio_prompt_path=reference or None)
+                else:
+                    wav = model.generate(text, language_id=language, audio_prompt_path=reference or None,
+                                         exaggeration=exaggeration, cfg_weight=cfg_weight)
             return model.sr, wav.squeeze(0).cpu().numpy()
         finally:
             model.conds = default_conds
@@ -172,21 +209,25 @@ def synthesize(text, language='en', reference=None, voice=None, exaggeration=0.5
 api = FastAPI(title='Chatterbox REST API', version='1.0.0', lifespan=lifespan)
 
 class ModelSettings(BaseModel):
-    idle_timeout_seconds: int = Field(default=7200, ge=0, le=2592000, strict=True)
+    # Omitted settings keep their value.
+    idle_timeout_seconds: int | None = Field(default=None, ge=0, le=2592000, strict=True)
+    default_model: Literal['chatterbox-multilingual-v3', 'chatterbox-nano'] | None = None
 
 @api.get('/model/settings')
 def model_settings():
-    return {'idle_timeout_seconds': idle_timeout_seconds}
+    return {'idle_timeout_seconds': idle_timeout_seconds, 'default_model': default_model}
 
 @api.put('/model/settings')
 def update_model_settings(settings: ModelSettings):
-    global idle_timeout_seconds
+    global idle_timeout_seconds, default_model
     with lock:
+        updated = model_settings() | settings.model_dump(exclude_none=True)
         temporary = SETTINGS_FILE.with_suffix('.tmp')
-        temporary.write_text(json.dumps(settings.model_dump()), encoding='utf-8')
+        temporary.write_text(json.dumps(updated), encoding='utf-8')
         temporary.replace(SETTINGS_FILE)
-        idle_timeout_seconds = settings.idle_timeout_seconds
-        return model_settings()
+        idle_timeout_seconds = updated['idle_timeout_seconds']
+        default_model = updated['default_model']
+        return updated
 
 def ui_timeout(minutes):
     seconds = minutes * 60
@@ -197,7 +238,7 @@ def ui_timeout(minutes):
 class SpeechRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     input: str = Field(validation_alias=AliasChoices('input', 'text'), min_length=1, max_length=4096)
-    model: str = 'chatterbox-multilingual-v3'
+    model: str | None = None
     language: str = 'en'
     voice: str | dict[str, str] | None = None
     exaggeration: float = Field(default=0.5, ge=0, le=2)
@@ -223,17 +264,15 @@ async def validation_error(request: Request, exc: RequestValidationError):
     from fastapi.exception_handlers import request_validation_exception_handler
     return await request_validation_exception_handler(request, exc)
 
-MODEL_ID = 'chatterbox-multilingual-v3'
-
 @api.get('/v1/models')
 def models_list():
-    return {'object': 'list', 'data': [{'id': MODEL_ID, 'object': 'model', 'created': 0, 'owned_by': 'local'}]}
+    return {'object': 'list', 'data': [{'id': name, 'object': 'model', 'created': 0, 'owned_by': 'local'} for name in MODEL_IDS]}
 
 @api.get('/v1/models/{model_id}')
 def models_get(model_id: str):
-    if model_id != MODEL_ID:
+    if model_id not in MODEL_IDS:
         raise HTTPException(404, 'Unknown model')
-    return models_list()['data'][0]
+    return models_list()['data'][MODEL_IDS.index(model_id)]
 
 @api.get('/model/status')
 def model_status():
@@ -280,8 +319,7 @@ def voices_sample(voice_id: str):
     return Response(data, media_type='audio/wav', headers={'Content-Disposition': f'attachment; filename="{voice_id}.wav"'})
 
 def speech_audio(request):
-    if request.model != MODEL_ID:
-        raise HTTPException(404, f'Unknown model. Use {MODEL_ID}; OpenAI hosted models are not available here')
+    choose_model(request.model, request.language)
     if request.response_format not in FORMATS:
         raise HTTPException(400, 'Supported formats: mp3, opus, aac, flac, wav, pcm')
     if request.instructions:
@@ -296,7 +334,8 @@ def speech_audio(request):
     if voice == 'default':
         voice = None
     sr, audio = synthesize(request.input, request.language, voice=voice,
-                           exaggeration=request.exaggeration, cfg_weight=request.cfg_weight)
+                           exaggeration=request.exaggeration, cfg_weight=request.cfg_weight,
+                           requested_model=request.model)
     return sr, adjust_speed(audio, sr, request.speed)
 
 @api.post('/v1/audio/speech', response_class=Response)
@@ -319,9 +358,9 @@ def speech_timestamps(request: SpeechRequest):
                           'warnings': ['Timings are model estimates, not guaranteed exact boundaries.'] +
                                       (['Some words could not be aligned.'] if any(not w['aligned'] for w in words) else [])}}
 
-def ui_generate(text, language, reference, voice=''):
+def ui_generate(text, language, reference, voice='', requested_model=''):
     try:
-        return synthesize(text, language, reference, voice)
+        return synthesize(text, language, reference, voice, requested_model=requested_model)
     except HTTPException as exc:
         raise gr.Error(exc.detail) from exc
 
@@ -365,6 +404,7 @@ with gr.Blocks(title='Chatterbox TTS') as ui:
     gr.Markdown('# Chatterbox TTS\nGenerate speech locally. [REST API documentation](/docs)')
     text = gr.Textbox(label='Text', lines=5, value='Hello! Chatterbox is running locally on this computer.')
     language = gr.Dropdown(choices=[(name, code) for code, name in SUPPORTED_LANGUAGES.items()], value='en', label='Language')
+    model_choice = gr.Dropdown(choices=[('Default model', ''), ('Multilingual V3', MULTILINGUAL), ('Nano (English, fast)', NANO)], value='', label='Model')
     voice = gr.Dropdown(choices=voice_choices(), value='', label='Stored voice (takes priority over uploaded reference)')
     voice_id = gr.Textbox(value='', label='Voice ID', interactive=False, buttons=['copy'])
     refresh = gr.Button('Refresh stored voices')
@@ -386,9 +426,11 @@ with gr.Blocks(title='Chatterbox TTS') as ui:
     refresh.click(lambda: gr.Dropdown(choices=voice_choices(), value=''), outputs=voice, api_name=False)
     generate_button = gr.Button('Generate speech', variant='primary')
     audio = gr.Audio(label='Generated speech')
-    generate_button.click(ui_generate, [text, language, reference, voice], audio, api_name='synthesize', concurrency_limit=1)
+    generate_button.click(ui_generate, [text, language, reference, voice, model_choice], audio, api_name='synthesize', concurrency_limit=1)
     with gr.Accordion('Model memory', open=False):
         model_info = gr.JSON(label='Model status')
+        default_choice = gr.Dropdown(choices=[('Multilingual V3', MULTILINGUAL), ('Nano for English, Multilingual V3 for other languages', NANO)], value=lambda: default_model, label='Default model')
+        gr.Button('Save default model').click(lambda name: update_model_settings(ModelSettings(default_model=name)), default_choice, model_info, api_name=False)
         timeout = gr.Number(value=idle_timeout_seconds / 60, label='Auto-unload after idle minutes (0 disables)', minimum=0, maximum=43200)
         gr.Button('Save idle timeout').click(ui_timeout, timeout, model_info, api_name=False)
         ui.load(lambda: idle_timeout_seconds / 60, outputs=timeout, api_name=False)
@@ -399,4 +441,5 @@ with gr.Blocks(title='Chatterbox TTS') as ui:
 app = gr.mount_gradio_app(api, ui.queue(), path='/', server_name='127.0.0.1', server_port=7860)
 
 if __name__ == '__main__':
+    prevent_throttling()
     uvicorn.run(app, host='127.0.0.1', port=7860)

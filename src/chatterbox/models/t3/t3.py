@@ -414,12 +414,13 @@ class T3(nn.Module):
 
         generated_speech_tokens = []
 
+        # The transformer may run in lower precision than the embeddings and the head.
         llm_outputs = self.tfmr(
-            inputs_embeds=embeds,
+            inputs_embeds=embeds.to(self.tfmr.dtype),
             use_cache=True
         )
 
-        hidden_states = llm_outputs[0]
+        hidden_states = llm_outputs[0].to(self.speech_head.weight.dtype)
         past_key_values = llm_outputs.past_key_values
 
         speech_hidden = hidden_states[:, -1:]
@@ -436,12 +437,12 @@ class T3(nn.Module):
             current_speech_embed = self.speech_emb(current_speech_token)
 
             llm_outputs = self.tfmr(
-                inputs_embeds=current_speech_embed,
+                inputs_embeds=current_speech_embed.to(self.tfmr.dtype),
                 past_key_values=past_key_values,
                 use_cache=True
             )
 
-            hidden_states = llm_outputs[0]
+            hidden_states = llm_outputs[0].to(self.speech_head.weight.dtype)
             past_key_values = llm_outputs.past_key_values
             speech_logits = self.speech_head(hidden_states)
 

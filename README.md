@@ -1,12 +1,12 @@
 # Chatterbox local REST server
 
-Windows/CUDA setup for Chatterbox Multilingual V3, with a browser interface, REST speech generation, explicit GPU model management, persistent voice samples, and private Tailscale HTTPS access.
+Windows setup for Chatterbox Multilingual V3 on NVIDIA and Intel Arc GPUs, with a browser interface, REST speech generation, explicit GPU model management, persistent voice samples, and private Tailscale HTTPS access.
 
 This repository retains Resemble AI's upstream Git history and source. Local additions are on branch `local-server`; remote `upstream` points to https://github.com/resemble-ai/chatterbox. The upstream base commit is `5de7a54aa4e5e2baadb0182dde554908b48b85c2`. See [README.upstream.md](README.upstream.md) for model information and [LICENSE](LICENSE) for the upstream MIT license.
 
 ## Setup
 
-Requirements: Windows, Python 3.11 x64, Git, a CUDA-capable NVIDIA GPU with a suitable driver, and enough disk space for the environment and model files. The configuration was tested on an RTX 4090 with 24 GB VRAM. Tailscale is optional for local use. FFmpeg is useful for browser audio input.
+Requirements: Windows, Python 3.11 x64, Git, an NVIDIA (CUDA) or Intel Arc GPU with a current driver, and enough disk space for the environment and model files. The CUDA configuration was tested on an RTX 4090 with 24 GB VRAM. Tailscale is optional for local use. FFmpeg is useful for browser audio input.
 
 ```powershell
 Set-Location D:\Git\Projects\chatterbox-server
@@ -14,13 +14,30 @@ Set-Location D:\Git\Projects\chatterbox-server
 .\Start.ps1
 ```
 
-Pass your own Python 3.11 executable if different. Setup creates `.venv`, installs the pinned Windows/CUDA dependencies, installs this source in editable mode, and downloads the multilingual model. Large artifacts use chunked downloads with SHA256 verification against `scripts/artifacts.json`. Already verified files are reused. `-SkipModels` installs just the environment; download models into `data/models` later with:
+Pass your own Python 3.11 executable if different. Setup creates `.venv`, installs the pinned dependencies for your GPU, installs this source in editable mode, and downloads the multilingual model. Large artifacts use chunked downloads with SHA256 verification against `scripts/artifacts.json`. Already verified files are reused. `-SkipModels` installs just the environment; download models into `data/models` later with:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts/download_artifacts.py --group models
 ```
 
 The Python environment, downloaded models, voice recordings, logs, and other runtime files are excluded from Git. No private voice sample is included. This repository is a reproducible source copy; the server source and runtime data now live in this repository. Models are stored in `data/models` and saved recordings plus metadata in `data/voices`. The entire `data` folder is ignored by Git. The existing Python environment remains in the original Codex workspace; the original launcher reuses it to run this repository's source. Run `Setup.ps1` to create an independent environment here.
+
+### NVIDIA or Intel Arc
+
+Setup detects the GPU. Pass `-Device cuda` or `-Device xpu` (Intel Arc) to choose. Each needs its own PyTorch build, so delete `.venv` before switching an existing copy.
+
+The server uses the first available of CUDA, Intel Arc and CPU. Set the environment variable `CHATTERBOX_DEVICE` to `cuda`, `xpu` or `cpu` to override. `/model/status` shows the device in use.
+
+### Nano
+
+Chatterbox Nano is a smaller, English-only model that generates speech much faster. Download it and make it the default:
+
+```powershell
+.\.venv\Scripts\python.exe scripts/download_artifacts.py --group nano
+Invoke-RestMethod http://127.0.0.1:7860/model/settings -Method Put -ContentType application/json -Body '{"default_model": "chatterbox-nano"}'
+```
+
+You can also choose it under Model memory in the web interface. Other languages still use Multilingual V3. One model is loaded at a time, so switching takes a few seconds. Nano needs voice samples longer than 5 seconds; shorter ones use Multilingual V3 unless the request names Nano.
 
 ## Browser and REST API
 
@@ -35,7 +52,7 @@ OpenAPI: http://127.0.0.1:7860/openapi.json
 | GET | `/model/status` | State and PyTorch GPU allocation metrics |
 | POST | `/model/load` | Load Multilingual V3 onto the GPU |
 | POST | `/model/unload` | Release model weights and audio caches |
-| GET / PUT | `/model/settings` | Read/save `idle_timeout_seconds` (default 7200; 0 disables; maximum 30 days) |
+| GET / PUT | `/model/settings` | Read/save `idle_timeout_seconds` (default 7200; 0 disables; maximum 30 days) and `default_model` |
 | POST | `/v1/audio/speech` | Generate binary audio (MP3 by default) |
 | POST | `/v1/audio/speech/with-timestamps` | Audio plus forced-aligned word timestamps |
 | GET | `/v1/models` | OpenAI-style model discovery |

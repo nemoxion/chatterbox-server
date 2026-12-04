@@ -90,15 +90,16 @@ class T3HuggingfaceBackend(LlamaPreTrainedModel, GenerationMixin):
         assert return_dict
         assert output_hidden_states
 
+        # The transformer may run in lower precision than the embeddings and the head.
         tfmr_out = self.model(
-            inputs_embeds=inputs_embeds,
+            inputs_embeds=inputs_embeds.to(self.model.dtype),
             past_key_values=past_key_values,
             use_cache=use_cache,
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
             return_dict=True,
         )
-        hidden_states = tfmr_out.hidden_states[-1]  # (B, seq, dim)
+        hidden_states = tfmr_out.hidden_states[-1].to(self.speech_head.weight.dtype)  # (B, seq, dim)
 
         logits = self.speech_head(hidden_states)
         # assert inputs_embeds.size(0) == 1 # (disabled for CFG)
